@@ -1,0 +1,5 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="22" height="22" viewBox="0 0 22 22">
+  <!-- the same glasses on the grid of 22 pixels, where a chart would be noise -->
+  <rect width="22" height="22" rx="5" fill="#1c1e20"/>
+  <path d="M1 6h20v2h-1v5l-2 2h-4l-2-2V8h-2v5l-2 2H4l-2-2V8H1zM10 10h2v1h-2z" fill="#9cc2a5"/>
+</svg>

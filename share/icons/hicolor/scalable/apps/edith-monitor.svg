@@ -1,0 +1,20 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128">
+  <!-- square aviators with a double bridge, and the monitor's chart on their lenses -->
+  <defs>
+    <path id="lens" d="M17 36H52.5Q58.5 36 58.3 42L57.6 64Q57.3 70 54 75L49.5 81.5Q46 86.5 40 86.5H27Q20.5 86.5 17 81Q12.8 74 12 64L10.7 42.5Q10.3 36 17 36Z"/>
+    <clipPath id="lenses"><use href="#lens"/><use href="#lens" transform="matrix(-1 0 0 1 128 0)"/></clipPath>
+  </defs>
+  <rect x="4" y="4" width="120" height="120" rx="27" fill="#1c1e20"/>
+  <g transform="translate(5.12 7.5) scale(.92)">
+    <g clip-path="url(#lenses)">
+      <path d="M8 34h112v56H8z" fill="#33403a"/>
+      <path d="M19 90V69h13v21zM37 90V59h13v31zM78 90V64h13v26zM96 90V48h13v42z" fill="#9cc2a5"/>
+    </g>
+    <g fill="none" stroke="#e4e5e2" stroke-width="5">
+      <use href="#lens"/>
+      <use href="#lens" transform="matrix(-1 0 0 1 128 0)"/>
+      <path d="M57 51h14"/>
+      <path d="M8.5 38h111" stroke-width="7" stroke-linecap="round"/>
+    </g>
+  </g>
+</svg>

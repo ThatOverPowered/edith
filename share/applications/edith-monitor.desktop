@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Edith Monitor
+Name[es]=Monitor de Edith
+Comment=What Edith is doing, and how fast
+Comment[es]=Qué hace Edith y a qué velocidad
+Exec=edith-monitor
+Icon=edith-monitor
+Categories=System;Monitor;
