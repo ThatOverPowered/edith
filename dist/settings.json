@@ -1,0 +1,27 @@
+{
+ "env": {
+  "ANTHROPIC_BASE_URL": "http://127.0.0.1:8000",
+  "ANTHROPIC_AUTH_TOKEN": "local",
+  "CLAUDE_CODE_MAX_CONTEXT_TOKENS": "250000",
+  "CLAUDE_CODE_SUBAGENT_MODEL": "Muse",
+  "ANTHROPIC_DEFAULT_HAIKU_MODEL": "Muse",
+  "ANTHROPIC_DEFAULT_SONNET_MODEL": "Muse",
+  "ANTHROPIC_DEFAULT_OPUS_MODEL": "Muse",
+  "ANTHROPIC_DEFAULT_FABLE_MODEL": "Muse",
+  "API_TIMEOUT_MS": "1800000",
+  "CLAUDE_STREAM_IDLE_TIMEOUT_MS": "1800000",
+  "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1"
+ },
+ "model": "Muse",
+ "effortLevel": "high",
+ "permissions": {
+  "deny": [
+   "ScheduleWakeup"
+  ]
+ },
+ "precomputeCompactionEnabled": false,
+ "idleCompaction": false,
+ "promptSuggestionEnabled": false,
+ "awaySummaryEnabled": false,
+ "autoDreamEnabled": false
+}

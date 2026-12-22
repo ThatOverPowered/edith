@@ -1,0 +1,70 @@
+#version 460
+// End of a block for one token (workgroup): h += rms(o) * wo, and x = rms(h) * wx in swizzled f16 for the next product.
+// Without ADD, h is replaced; without NORM, o goes in as it is.
+//
+// With CONV (the draft), o is first o_i = (base0 + dyn0_i) y_i + (base1 + dyn1_i) y_(i-1), of the block's outputs.
+#include "common.glsl"
+layout(local_size_x = 256) in;
+layout(push_constant) uniform PC {
+    uint64_t o, wo, h, wx, x, feat; // wo 0: ones; h 0: not kept; x 0: none; feat: h in swizzled f16, 0: none
+    uint dim, flags, feat_tok;      // feat_tok: bytes per token of feat
+    float eps;                      // of the norm of o
+#ifdef CONV
+    uint64_t dyn, base;
+#endif
+} pc;
+
+const uint ADD = 1u, NORM = 2u;
+const uint N = 7u; // ceil(6656 / 4 / 256)
+shared float red[4];
+
+float total(float v) {
+    v = subgroupAdd(v);
+    barrier();
+    if (subgroupElect()) red[gl_SubgroupID] = v;
+    barrier();
+    return ((red[0] + red[1]) + red[2]) + red[3];
+}
+
+void main() {
+    uint t = gl_WorkGroupID.x, l = gl_LocalInvocationID.x, nv = pc.dim / 4u;
+    V4 o = V4(pc.o + uint64_t(t * pc.dim) * 4ul), h = V4(pc.h + uint64_t(t * pc.dim) * 4ul);
+    vec4 v[N], g[N], a[N], b[N];
+    [[unroll]] for (uint i = 0u; i < N; i++) {
+        uint e = i * 256u + l;
+        v[i] = vec4(0.0); g[i] = vec4(0.0); a[i] = vec4(1.0); b[i] = vec4(0.0);
+        if (e < nv) {
+            v[i] = o.v[e];
+#ifdef CONV
+            F32 dy = F32(pc.dyn + uint64_t(t * 1664u + 832u + (e >> 2)) * 4ul);
+            V4 bs = V4(pc.base + uint64_t(2u * pc.dim) * 4ul);
+            v[i] *= bs.v[e] + dy.v[0];
+            if (t > 0u) v[i] += (bs.v[nv + e] + dy.v[416]) * V4(pc.o + uint64_t((t - 1u) * pc.dim) * 4ul).v[e];
+#endif
+            if (pc.wo != 0ul) a[i] = V4(pc.wo).v[e];
+            if (pc.wx != 0ul) b[i] = V4(pc.wx).v[e];
+            if ((pc.flags & ADD) != 0u) g[i] = h.v[e];
+        }
+    }
+    float s = 0.0;
+    if ((pc.flags & NORM) != 0u) {
+        [[unroll]] for (uint i = 0u; i < N; i++) s += dot(v[i], v[i]);
+        s = 1.0 / sqrt(total(s) / float(pc.dim) + pc.eps);
+        [[unroll]] for (uint i = 0u; i < N; i++) v[i] *= s;
+    }
+    s = 0.0;
+    [[unroll]] for (uint i = 0u; i < N; i++) {
+        v[i] = v[i] * a[i] + g[i];
+        s += dot(v[i], v[i]);
+    }
+    if (pc.x != 0ul) s = 1.0 / sqrt(total(s) / float(pc.dim) + 1e-5);
+    uint64_t xp = pc.x + uint64_t(t * pc.dim) * 2ul;
+    [[unroll]] for (uint i = 0u; i < N; i++) {
+        uint e = i * 256u + l;
+        if (e < nv) {
+            if (pc.h != 0ul) h.v[e] = v[i];
+            if (pc.feat != 0ul) U2(pc.feat + uint64_t(t) * pc.feat_tok).v[swz4(e)] = pack4(v[i]);
+            if (pc.x != 0ul) U2(xp).v[swz4(e)] = pack4(v[i] * s * b[i]);
+        }
+    }
+}

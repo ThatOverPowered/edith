@@ -1,0 +1,74 @@
+#version 460
+// The K largest logits of each row and a few more, in no order. STAGE 0 takes the range of the values, 1 a histogram, and 2
+// the values from the bin where the count reaches K. A row with more than CAP of those is left to the CPU.
+#include "common.glsl"
+#extension GL_KHR_shader_subgroup_shuffle : require
+layout(local_size_x = 64) in;
+layout(push_constant) uniform PC {
+    uint64_t v, h, o; // logits; per row, 2 words (range) and BINS counters; per row, a count and CAP pairs (id, value)
+    uint n, k;
+} pc;
+
+const uint BINS = 256u, CAP = 256u, CHUNK = 4096u;
+
+// unsigned integers in the order of the floats
+uint key(float x) { uint b = floatBitsToUint(x); return (b & 0x80000000u) != 0u ? ~b : b | 0x80000000u; }
+float unkey(uint k) { return uintBitsToFloat((k & 0x80000000u) != 0u ? k & 0x7fffffffu : ~k); }
+
+#if STAGE == 1
+shared uint hist[BINS];
+#endif
+
+void main() {
+    uint l = gl_SubgroupInvocationID, row = gl_WorkGroupID.y, c0 = gl_WorkGroupID.x * CHUNK;
+    V4 v = V4(pc.v + uint64_t(row) * pc.n * 4ul);
+    U32 h = U32(pc.h + uint64_t(row * (BINS + 2u)) * 4ul);
+#if STAGE == 0
+    uint a = 0u, b = 0u; // the largest key, and the largest complement: the counters start at zero
+    for (uint i = c0 / 4u + l; i < min(c0 + CHUNK, pc.n) / 4u; i += 64u) {
+        vec4 x = v.v[i];
+        a = max(a, key(max(max(x.x, x.y), max(x.z, x.w))));
+        b = max(b, ~key(min(min(x.x, x.y), min(x.z, x.w))));
+    }
+    a = subgroupMax(a);
+    b = subgroupMax(b);
+    if (subgroupElect()) {
+        atomicMax(h.v[0], a);
+        atomicMax(h.v[1], b);
+    }
+#else
+    float lo = unkey(~h.v[1]), f = float(BINS - 1u) / max(unkey(h.v[0]) - lo, 1e-20);
+#if STAGE == 1
+    [[unroll]] for (uint i = l; i < BINS; i += 64u) hist[i] = 0u;
+    barrier();
+    for (uint i = c0 / 4u + l; i < min(c0 + CHUNK, pc.n) / 4u; i += 64u) {
+        uvec4 b = uvec4((v.v[i] - lo) * f);
+        [[unroll]] for (uint j = 0u; j < 4u; j++) atomicAdd(hist[b[j]], 1u);
+    }
+    barrier();
+    [[unroll]] for (uint i = l; i < BINS; i += 64u) if (hist[i] > 0u) atomicAdd(h.v[2u + i], hist[i]);
+#else
+    // the bin where the count from the top reaches K: lane l has bins 4j+3 .. 4j of group j = 63 - l
+    uint j = 63u - l;
+    uvec4 c = uvec4(h.v[2u + 4u * j + 3u], h.v[2u + 4u * j + 2u], h.v[2u + 4u * j + 1u], h.v[2u + 4u * j]);
+    uint before = subgroupExclusiveAdd(c.x + c.y + c.z + c.w), cut = 0u;
+    [[unroll]] for (uint i = 0u; i < 4u; i++) {
+        if (before < pc.k && before + c[i] >= pc.k) cut = 4u * j + 3u - i;
+        before += c[i];
+    }
+    cut = subgroupMax(cut);
+    U32 o = U32(pc.o + uint64_t(row * (1u + 2u * CAP)) * 4ul);
+    for (uint i = c0 / 4u + l; i < min(c0 + CHUNK, pc.n) / 4u; i += 64u) {
+        vec4 x = v.v[i];
+        bvec4 in_ = greaterThanEqual(uvec4((x - lo) * f), uvec4(cut));
+        if (any(in_)) [[unroll]] for (uint e = 0u; e < 4u; e++) if (in_[e]) {
+            uint at = atomicAdd(o.v[0], 1u);
+            if (at < CAP) {
+                o.v[1u + 2u * at] = i * 4u + e;
+                o.v[2u + 2u * at] = floatBitsToUint(x[e]);
+            }
+        }
+    }
+#endif
+#endif
+}

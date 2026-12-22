@@ -1,0 +1,140 @@
+#version 460
+// y[t][r] = sum_k W[r][k] * x[t][k] in f16 x f16 + f32, for RT tiles of 16 rows and NT of 16 tokens. Each lane decodes its
+// elements of W straight into the matrix registers. What a token gets does not depend on the others, nor on RT and NT.
+//
+// With GU, W is the ffn gate and W2 the up: y is silu(W x) * (W2 x), in f16 and swizzled for the next product.
+#include "common.glsl"
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#include "weights.glsl"
+
+layout(local_size_x = 64) in;
+#ifndef RT
+#define RT 2u
+#endif
+#ifndef PF
+#define PF 1
+#endif
+#ifndef NT
+#define NT 1u
+#endif
+layout(push_constant) uniform PC {
+    uint64_t w, w2, x, y, grid;
+    uint blocks, tiles;  // columns / 256, rows / 16
+    uint x_tok, y_tok;   // bytes per token
+    uint tokens;
+} pc;
+
+#define CM_A coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA>
+#define CM_B coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB>
+#define CM_C coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>
+
+CM_A toA(f16vec4 a) {
+    CM_A m;
+    m[0] = a.x; m[1] = a.y; m[2] = a.z; m[3] = a.w;
+    return m;
+}
+
+vec4 fromC(CM_C c) { return vec4(c[0], c[1], c[2], c[3]); }
+
+// The weights are asked for one block of 256 columns ahead, to hide part of the memory latency. Two are slower: the
+// registers they take leave fewer subgroups.
+struct Weights {
+    Raw w[RT];
+#ifdef GU
+    Raw u[RT];
+#endif
+};
+struct Ready { // the rest of a block, once its weights are here
+    uint x[NT][32];
+    Weights w;
+    uvec2 gw[RT][16]; // the table entries, read together: one wait instead of sixteen
+#ifdef GU
+    uvec2 gu[RT][16];
+#endif
+};
+
+Weights ask(uint b, uint64_t wp, uint64_t up, uint lane) {
+    Weights k;
+    [[unroll]] for (uint r = 0u; r < RT; r++) k.w[r] = load(wp + uint64_t((r * pc.blocks + b) * TB), lane);
+#ifdef GU
+    [[unroll]] for (uint r = 0u; r < RT; r++) k.u[r] = load(up + uint64_t((r * pc.blocks + b) * TB), lane);
+#endif
+    return k;
+}
+
+Ready prepare(Weights w, uint b, uint tok0, uint lh) {
+    Ready k;
+    k.w = w;
+    [[unroll]] for (uint n = 0u; n < NT; n++) {
+        U4 xp = U4(pc.x + uint64_t(min(tok0 + 16u * n, max(pc.tokens, 16u) - 1u)) * pc.x_tok + uint64_t(b * 512u + lh * 128u));
+        [[unroll]] for (uint i = 0u; i < 8u; i++) {
+            uvec4 v = xp.v[i];
+            k.x[n][4u * i] = v.x; k.x[n][4u * i + 1u] = v.y; k.x[n][4u * i + 2u] = v.z; k.x[n][4u * i + 3u] = v.w;
+        }
+    }
+    [[unroll]] for (uint r = 0u; r < RT; r++) [[unroll]] for (uint s = 0u; s < 16u; s++) k.gw[r][s] = entry(w.w[r], s, lh);
+#ifdef GU
+    [[unroll]] for (uint r = 0u; r < RT; r++) [[unroll]] for (uint s = 0u; s < 16u; s++) k.gu[r][s] = entry(w.u[r], s, lh);
+#endif
+    return k;
+}
+
+void main() {
+    grid = U2(pc.grid);
+    uint lane = gl_SubgroupInvocationID, lh = lane >> 4;
+    uint t0 = gl_WorkGroupID.x * RT;
+    uint tok0 = gl_WorkGroupID.y * NT * 16u + (lane & 15u);
+    uint64_t wp = pc.w + uint64_t(t0 * pc.blocks) * TB;
+    CM_C acc[RT][NT];
+    [[unroll]] for (uint r = 0u; r < RT; r++) [[unroll]] for (uint n = 0u; n < NT; n++) acc[r][n] = CM_C(0.0);
+#ifndef GU
+#define UP 0ul
+#else
+#define UP up
+    uint64_t up = pc.w2 + uint64_t(t0 * pc.blocks) * TB;
+    CM_C acu[RT][NT];
+    [[unroll]] for (uint r = 0u; r < RT; r++) [[unroll]] for (uint n = 0u; n < NT; n++) acu[r][n] = CM_C(0.0);
+#endif
+#if PF == 1
+    Weights nx = ask(0u, wp, UP, lane);
+#endif
+    for (uint b = 0u; b < pc.blocks; b++) {
+#if PF == 1
+        Ready k = prepare(nx, b, tok0, lh);
+        if (b + 1u < pc.blocks) nx = ask(b + 1u, wp, UP, lane);
+#else
+        Ready k = prepare(ask(b, wp, UP, lane), b, tok0, lh);
+#endif
+        [[unroll]] for (uint s = 0u; s < 16u; s++) {
+            CM_B mb[NT];
+            [[unroll]] for (uint n = 0u; n < NT; n++) {
+                f16vec2 x0 = unpackFloat2x16(k.x[n][2u * s]), x1 = unpackFloat2x16(k.x[n][2u * s + 1u]);
+                mb[n][0] = x0.x; mb[n][1] = x0.y; mb[n][2] = x1.x; mb[n][3] = x1.y;
+            }
+            [[unroll]] for (uint r = 0u; r < RT; r++) {
+                CM_A ma = toA(deq(k.w.w[r], k.gw[r][s], s, lh));
+                [[unroll]] for (uint n = 0u; n < NT; n++) acc[r][n] = coopMatMulAdd(ma, mb[n], acc[r][n]);
+#ifdef GU
+                ma = toA(deq(k.w.u[r], k.gu[r][s], s, lh));
+                [[unroll]] for (uint n = 0u; n < NT; n++) acu[r][n] = coopMatMulAdd(ma, mb[n], acu[r][n]);
+#endif
+            }
+        }
+    }
+    [[unroll]] for (uint n = 0u; n < NT; n++) {
+        uint tok = tok0 + 16u * n;
+        if (tok >= pc.tokens) break;
+        uint64_t yp = pc.y + uint64_t(tok) * pc.y_tok;
+        [[unroll]] for (uint r = 0u; r < RT; r++) {
+            uint tile = t0 + r;
+            vec4 v = fromC(acc[r][n]);
+#ifdef GU
+            v = silu(v) * fromC(acu[r][n]);
+            U2(yp).v[(tile >> 4) * 64u + lh * 16u + (tile & 15u)] = pack4(v);
+#else
+            V4(yp).v[tile * 4u + 2u * (lh & 1u) + (lh >> 1)] = v;
+#endif
+        }
+    }
+}

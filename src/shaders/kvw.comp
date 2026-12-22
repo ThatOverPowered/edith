@@ -1,0 +1,85 @@
+#version 460
+// K and V of one kv head and token (workgroup) into the cache: K normalized and, in local layers, rotated.
+#include "common.glsl"
+#include "kv.glsl"
+#extension GL_KHR_shader_subgroup_clustered : require
+layout(local_size_x = 64) in;
+layout(push_constant) uniform PC {
+    uint64_t k, v, w, par, base;
+    uint heads, rope;                       // as in qnorm.comp
+    uint page_bytes, off, ring, head_tiles; // kv.glsl
+    uint64_t from;                          // four bits for each of the first 16 places: the token that goes there
+} pc;
+
+#ifdef KV_K6V4
+shared uint qk[128], qv[128];
+
+// codes from 0 to n - 1 and, per group of 32 (16 lanes), n steps and the minimum less those n steps in f16, so that a
+// value is (1 + code / n) times the first plus the second; x gets the codes
+uint quant(inout vec2 x, float n) {
+    float lo = subgroupClusteredMin(min(x.x, x.y), 16), hi = subgroupClusteredMax(max(x.x, x.y), 16);
+    float d = unpackHalf2x16(packHalf2x16(vec2((hi - lo) * n / (n - 1.0), 0.0))).x;
+    uint h = packHalf2x16(vec2(d, lo - d));
+    vec2 dm = unpackHalf2x16(h);
+    x = dm.x > 0.0 ? clamp(floor((x - (dm.x + dm.y)) / dm.x * n + 0.5), vec2(0.0), vec2(n - 1.0)) : vec2(0.0);
+    return h;
+}
+#endif
+
+void main() {
+    uint l = gl_SubgroupInvocationID, to = gl_WorkGroupID.y, h = gl_WorkGroupID.x;
+    uint tok = to < 16u ? uint(pc.from >> (4u * to)) & 15u : to, at = (tok * pc.heads + h) * 128u;
+    uint pos = U32(pc.par).v[0] + to, p = pos & 15u;
+    uint64_t kt = tileAt(pc.base, pc.par, pc.page_bytes, pc.off, pc.ring, pc.head_tiles, h, pos >> 4), vt = kt + KTB;
+    uint i0 = pc.rope == 2u ? l : 2u * l, i1 = pc.rope == 2u ? l + 64u : 2u * l + 1u;
+    F32 k = F32(pc.k + uint64_t(at) * 4ul), w = F32(pc.w);
+    vec2 a = vec2(k.v[i0], k.v[i1]), b = V2(pc.v + uint64_t(at) * 4ul).v[l];
+    a *= vec2(w.v[i0], w.v[i1]) / sqrt(subgroupAdd(dot(a, a)) / 128.0 + 1e-5);
+    if (pc.rope != 0u) {
+        vec2 r = V2(pc.par + PAR_ROPE).v[tok * 64u + l];
+        a = vec2(a.x * r.x - a.y * r.y, a.x * r.y + a.y * r.x);
+    }
+    // position p in V's tile: quarter vh of the lanes, element vi of its four
+    uint vh = ((p >> 3) & 1u) | (((p >> 2) & 1u) << 1), vi = p & 3u;
+#ifdef KV_F16
+    uvec2 di = uvec2(i0, i1);
+    [[unroll]] for (uint j = 0u; j < 2u; j++) {
+        uint d = di[j], s = d >> 4;
+        U16(kt).v[(p + 16u * (((d >> 3) & 1u) | (((d >> 2) & 1u) << 1))) * 32u + 4u * s + (d & 3u)] = uint16_t(packHalf2x16(vec2(a[j], 0.0)));
+        d = 2u * l + j;
+        U16(vt).v[((d & 15u) + 16u * vh) * 32u + 4u * (d >> 4) + vi] = uint16_t(packHalf2x16(vec2(b[j], 0.0)));
+    }
+#endif
+#ifdef KV_K6V4
+    uint hk = quant(a, 64.0), hv = quant(b, 16.0), g = l >> 4;
+    if ((l & 15u) == 0u) {
+        U32(kt + 1536ul).v[p * 4u + g] = hk;
+        U16 hd = U16(vt + 1024ul + uint64_t((vh * 4u + g) * 16u));
+        hd.v[vi] = uint16_t(hv & 0xffffu);
+        hd.v[4u + vi] = uint16_t(hv >> 16);
+    }
+    qk[2u * l] = uint(a.x); qk[2u * l + 1u] = uint(a.y);
+    qv[2u * l] = uint(b.x); qv[2u * l + 1u] = uint(b.y);
+    barrier();
+    if (l < 16u) {
+        uint lh = l >> 2, j = l & 3u, word = 0u, low = 0u, d0 = 8u * (lh & 1u) + 4u * (lh >> 1);
+        [[unroll]] for (uint e = 0u; e < 8u; e++) {
+            uint s = 2u * j + (e >> 2), i = e & 3u;
+            word |= (qk[16u * s + d0 + i] >> 2) << (4u * (2u * (s & 1u) + (i >> 1)) + 16u * (i & 1u));
+        }
+        U32(kt).v[(p + 16u * lh) * 4u + j] = word;
+        if (j < 2u) {
+            [[unroll]] for (uint e = 0u; e < 16u; e++) {
+                uint s = 4u * j + (e >> 2), i = e & 3u;
+                low |= (qk[16u * s + d0 + i] & 3u) << (2u * (2u * (s & 3u) + (i >> 1)) + 16u * (i & 1u));
+            }
+            U32(kt + 1024ul).v[(p + 16u * lh) * 2u + j] = low;
+        }
+    }
+    // a word of V is shared with the three positions next to this one
+    uint d = l & 15u, j = l >> 4, sh = 4u * (vi >> 1) + 16u * (vi & 1u);
+    U32 vw = U32(vt + uint64_t(((d + 16u * vh) * 4u + j) * 4u));
+    atomicAnd(vw.v[0], ~(0x00000f0fu << sh));
+    atomicOr(vw.v[0], (qv[32u * j + d] | (qv[32u * j + 16u + d] << 8)) << sh);
+#endif
+}

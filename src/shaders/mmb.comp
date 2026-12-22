@@ -1,0 +1,104 @@
+#version 460
+// mm.comp for batches: each weight is decoded once for 16 NT tokens. Their x does not fit in registers: the 8 subgroups of
+// a workgroup share it in windows of 64 columns, and read the next one while they compute.
+#include "common.glsl"
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#include "weights.glsl"
+
+layout(local_size_x = 512) in;
+layout(push_constant) uniform PC {
+    uint64_t w, w2, x, y, grid;
+    uint blocks, tiles;  // columns / 256, rows / 16
+    uint x_tok, y_tok;   // bytes per token
+    uint tokens;
+} pc;
+
+#define CM_A coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA>
+#define CM_B coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB>
+#define CM_C coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>
+#define NX (NT * 2u * 64u / 512u) // uvec4 per invocation and window
+
+shared uvec2 xs[NT * 4u * 64u]; // [tile of tokens][step][lane]: the four elements of B a lane holds
+
+CM_A toA(f16vec4 a) {
+    CM_A m;
+    m[0] = a.x; m[1] = a.y; m[2] = a.z; m[3] = a.w;
+    return m;
+}
+
+vec4 fromC(CM_C c) { return vec4(c[0], c[1], c[2], c[3]); }
+
+// window v (of 4 steps) of the x of these tokens; invocation i takes pairs of steps
+void readX(out uvec4 q[NX], uint v, uint i, uint tok0) {
+    [[unroll]] for (uint p = 0u; p < NX; p++) {
+        uint e = i + 512u * p, lane = e & 63u, half_ = (e >> 6) & 1u, n = e >> 7;
+        uint tok = min(tok0 + 16u * n + (lane & 15u), pc.tokens - 1u);
+        q[p] = U4(pc.x + uint64_t(tok) * pc.x_tok + uint64_t((v >> 2) * 512u + (lane >> 4) * 128u + (v & 3u) * 32u + half_ * 16u)).v[0];
+    }
+}
+
+void main() {
+    grid = U2(pc.grid);
+    uint i = gl_LocalInvocationID.x, lane = gl_SubgroupInvocationID, lh = lane >> 4;
+    uint tok0 = gl_WorkGroupID.y * NT * 16u;
+    uint tile[RT];
+    [[unroll]] for (uint r = 0u; r < RT; r++) tile[r] = (gl_WorkGroupID.x * 8u + gl_SubgroupID) * RT + r;
+    CM_C acc[RT][NT];
+    [[unroll]] for (uint r = 0u; r < RT; r++) [[unroll]] for (uint n = 0u; n < NT; n++) acc[r][n] = CM_C(0.0);
+#ifdef GU
+    CM_C acu[RT][NT];
+    [[unroll]] for (uint r = 0u; r < RT; r++) [[unroll]] for (uint n = 0u; n < NT; n++) acu[r][n] = CM_C(0.0);
+#endif
+    uvec4 q[NX];
+    readX(q, 0u, i, tok0);
+    for (uint b = 0u; b < pc.blocks; b++) {
+        Raw raw[RT];
+        [[unroll]] for (uint r = 0u; r < RT; r++) raw[r] = load(pc.w + uint64_t(min(tile[r], pc.tiles - 1u) * pc.blocks + b) * TB, lane);
+#ifdef GU
+        Raw rau[RT];
+        [[unroll]] for (uint r = 0u; r < RT; r++) rau[r] = load(pc.w2 + uint64_t(min(tile[r], pc.tiles - 1u) * pc.blocks + b) * TB, lane);
+#endif
+        [[unroll]] for (uint v = 0u; v < 4u; v++) {
+            barrier(); // the last window has been used
+            [[unroll]] for (uint p = 0u; p < NX; p++) {
+                uint e = i + 512u * p, at = ((e >> 7) * 4u + ((e >> 6) & 1u) * 2u) * 64u + (e & 63u);
+                xs[at] = q[p].xy;
+                xs[at + 64u] = q[p].zw;
+            }
+            barrier();
+            if (b * 4u + v + 1u < pc.blocks * 4u) readX(q, b * 4u + v + 1u, i, tok0);
+            [[unroll]] for (uint s = 0u; s < 4u; s++) {
+                CM_B mb[NT];
+                [[unroll]] for (uint n = 0u; n < NT; n++) {
+                    uvec2 x = xs[(n * 4u + s) * 64u + lane];
+                    f16vec2 x0 = unpackFloat2x16(x.x), x1 = unpackFloat2x16(x.y);
+                    mb[n][0] = x0.x; mb[n][1] = x0.y; mb[n][2] = x1.x; mb[n][3] = x1.y;
+                }
+                [[unroll]] for (uint r = 0u; r < RT; r++) {
+                    CM_A ma = toA(deq(raw[r], entry(raw[r], v * 4u + s, lh), v * 4u + s, lh));
+                    [[unroll]] for (uint n = 0u; n < NT; n++) acc[r][n] = coopMatMulAdd(ma, mb[n], acc[r][n]);
+#ifdef GU
+                    ma = toA(deq(rau[r], entry(rau[r], v * 4u + s, lh), v * 4u + s, lh));
+                    [[unroll]] for (uint n = 0u; n < NT; n++) acu[r][n] = coopMatMulAdd(ma, mb[n], acu[r][n]);
+#endif
+                }
+            }
+        }
+    }
+    [[unroll]] for (uint n = 0u; n < NT; n++) {
+        uint tok = tok0 + 16u * n + (lane & 15u);
+        if (tok >= pc.tokens) break;
+        uint64_t yp = pc.y + uint64_t(tok) * pc.y_tok;
+        [[unroll]] for (uint r = 0u; r < RT; r++) {
+            if (tile[r] >= pc.tiles) break;
+            vec4 v = fromC(acc[r][n]);
+#ifdef GU
+            v = silu(v) * fromC(acu[r][n]);
+            U2(yp).v[(tile[r] >> 4) * 64u + lh * 16u + (tile[r] & 15u)] = pack4(v);
+#else
+            V4(yp).v[tile[r] * 4u + 2u * (lh & 1u) + (lh >> 1)] = v;
+#endif
+        }
+    }
+}

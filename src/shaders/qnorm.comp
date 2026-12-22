@@ -1,0 +1,26 @@
+#version 460
+// Queries of one head and token (workgroup): RMS norm, weight and, in local layers, the rotary embedding. They go to f16
+// scaled so that Q K' is a power of 2 (attn.comp).
+#include "common.glsl"
+#include "kv.glsl"
+layout(local_size_x = 64) in;
+layout(push_constant) uniform PC {
+    uint64_t q, w, par, y;
+    uint heads, rope; // rope: 0 none, 1 pairs (2i, 2i+1), 2 pairs (i, i+64)
+} pc;
+
+void main() {
+    uint l = gl_SubgroupInvocationID, at = (gl_WorkGroupID.y * pc.heads + gl_WorkGroupID.x) * 128u;
+    uint i0 = pc.rope == 2u ? l : 2u * l, i1 = pc.rope == 2u ? l + 64u : 2u * l + 1u;
+    F32 q = F32(pc.q + uint64_t(at) * 4ul), w = F32(pc.w);
+    vec2 v = vec2(q.v[i0], q.v[i1]), a = vec2(w.v[i0], w.v[i1]);
+    v *= a / sqrt(subgroupAdd(dot(v, v)) / 128.0 + 1e-5);
+    if (pc.rope != 0u) {
+        vec2 r = V2(pc.par + PAR_ROPE).v[gl_WorkGroupID.y * 64u + l];
+        v = vec2(v.x * r.x - v.y * r.y, v.x * r.y + v.y * r.x);
+    }
+    U16 y = U16(pc.y + uint64_t(at) * 2ul);
+    uint p = packHalf2x16(v * 0.12751743082459868); // 1 / (sqrt(128) ln 2)
+    y.v[i0] = uint16_t(p & 0xffffu);
+    y.v[i1] = uint16_t(p >> 16);
+}

@@ -1,0 +1,40 @@
+#version 460
+// Joins the ranges of attn.comp for one head and token (workgroup): with M the largest maximum,
+// o = sum_z O_z 2^(m_z - M) / sum_z l_z 2^(m_z - M), times the sigmoid of the gate if there is one; swizzled f16.
+#include "common.glsl"
+layout(local_size_x = 64) in;
+layout(push_constant) uniform PC {
+    uint64_t rec, gate, x; // gate 0: none
+    uint heads, nz;
+} pc;
+
+void main() {
+    uint l = gl_SubgroupInvocationID, h = gl_WorkGroupID.x, t = gl_WorkGroupID.y, nz = pc.nz;
+    uint64_t r = pc.rec + uint64_t((t * pc.heads + h) * nz) * 528ul;
+    float m = -1e30;
+    for (uint z = l; z < nz; z += 64u) m = max(m, V2(r + uint64_t(z) * 528ul).v[0].x);
+    m = subgroupMax(m);
+    float s = 0.0;
+    vec2 o = vec2(0.0);
+    for (uint z0 = 0u; z0 < nz; z0 += 8u) {
+        vec2 ml[8], v[8];
+        [[unroll]] for (uint i = 0u; i < 8u; i++) {
+            uint z = min(z0 + i, nz - 1u);
+            V2 p = V2(r + uint64_t(z) * 528ul);
+            ml[i] = p.v[0];
+            v[i] = p.v[2u + l];
+        }
+        [[unroll]] for (uint i = 0u; i < 8u; i++) {
+            float f = z0 + i < nz ? exp2(ml[i].x - m) : 0.0;
+            s += ml[i].y * f;
+            o += v[i] * f;
+        }
+    }
+    o /= s;
+    if (pc.gate != 0ul) {
+        vec2 g = V2(pc.gate + uint64_t((t * pc.heads + h) * 128u) * 4ul).v[l];
+        o *= 1.0 / (1.0 + exp(-g));
+    }
+    uint c = h * 64u + l; // pair of columns
+    U32(pc.x + uint64_t(t * pc.heads * 128u) * 2ul).v[swz4(c >> 1) * 2u + (c & 1u)] = packHalf2x16(o);
+}

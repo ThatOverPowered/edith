@@ -1,0 +1,24 @@
+#version 460
+// The draft's convolution at the input of a block: y_i = (base0 + dyn0_i) x_i + (base1 + dyn1_i) x_(i-1) for token i
+// of the draft block (workgroup), zero before its first token; x and y are swizzled f16.
+#include "common.glsl"
+layout(local_size_x = 256) in;
+layout(push_constant) uniform PC {
+    uint64_t x, dyn, base, y;
+    uint dim;
+} pc;
+
+vec4 get(uint t, uint e) {
+    uvec2 w = U2(pc.x + uint64_t(t * pc.dim) * 2ul).v[swz4(e)];
+    return vec4(unpackHalf2x16(w.x), unpackHalf2x16(w.y));
+}
+
+void main() {
+    uint t = gl_WorkGroupID.x, nv = pc.dim / 4u;
+    F32 dy = F32(pc.dyn + uint64_t(t * 1664u) * 4ul);
+    for (uint e = gl_LocalInvocationID.x; e < nv; e += 256u) {
+        vec4 v = (V4(pc.base).v[e] + dy.v[e >> 2]) * get(t, e);
+        if (t > 0u) v += (V4(pc.base).v[nv + e] + dy.v[416u + (e >> 2)]) * get(t - 1u, e);
+        U2(pc.y + uint64_t(t * pc.dim) * 2ul).v[swz4(e)] = pack4(v);
+    }
+}

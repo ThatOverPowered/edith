@@ -1,0 +1,188 @@
+#version 460
+// Attention on the matrix units: per CS tiles of 16 positions, S' = K Q', a running softmax (when a row's maximum grows,
+// what it had is scaled down) and O' = V' P'. S' already has the layout P' needs. A tile of queries: 16 / G tokens x G heads.
+//
+// A range is SPT tiles, one per workgroup in z; attn_merge.comp joins the records: (max, sum, -, -, 128 undivided sums).
+//
+// W > 0: a token sees the last W positions, itself included. BLOCK (the draft): up to the end of the pass. TREE: of the
+// tokens of the pass, only the ones it goes after.
+#include "common.glsl"
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_KHR_shader_subgroup_vote : require
+#include "kv.glsl"
+layout(local_size_x = 64) in;
+#ifndef TQ
+#define TQ 1u
+#endif
+#ifndef CS
+#define CS 4u
+#endif
+layout(push_constant) uniform PC {
+    uint64_t q, par, base, y;
+    uint heads, group;                      // query heads, and how many share a kv head
+    uint window, block;
+    uint spt, nz;                           // tiles per range, ranges
+    uint page_bytes, off, ring, head_tiles; // kv.glsl
+    uint tokens;
+} pc;
+
+#define CM_A coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA>
+#define CM_B coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB>
+#define CM_C coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>
+
+#if defined(KV_F16)
+struct Kr { uint q[16]; };
+#define Vr Kr
+Kr loadK(uint64_t t, uint lane) {
+    Kr r;
+    [[unroll]] for (uint i = 0u; i < 4u; i++) {
+        uvec4 a = U4(t).v[4u * lane + i];
+        r.q[4u * i] = a.x; r.q[4u * i + 1u] = a.y; r.q[4u * i + 2u] = a.z; r.q[4u * i + 3u] = a.w;
+    }
+    return r;
+}
+#define loadV loadK
+f16vec4 deqK(Kr r, uint s) { return f16vec4(unpackFloat2x16(r.q[2u * s]), unpackFloat2x16(r.q[2u * s + 1u])); }
+#define deqV deqK
+#elif defined(KV_K6V4)
+struct Kr { uvec4 q, h; uvec2 low; };
+struct Vr { uvec4 q; uvec4 h[4]; };
+Kr loadK(uint64_t t, uint lane) { return Kr(U4(t).v[lane], U4(t).v[96u + (lane & 15u)], U2(t).v[128u + lane]); }
+Vr loadV(uint64_t t, uint lane) {
+    Vr r;
+    r.q = U4(t).v[lane];
+    [[unroll]] for (uint g = 0u; g < 4u; g++) r.h[g] = U4(t).v[64u + (lane >> 4) * 4u + g];
+    return r;
+}
+// codes as 1 + q/16 (or 1 + q/64, with two more bits in each half of `low`) in f16: the 1 is already out of the minimum
+f16vec4 codes(uvec4 q, uint s, uvec2 low) {
+    uint w = q[s >> 1];
+    uint a = (s & 1u) == 0u ? w << 6 : w >> 2, b = (s & 1u) == 0u ? w << 2 : w >> 6;
+    return f16vec4(unpackFloat2x16((a & 0x03c003c0u) | low.x | 0x3c003c00u), unpackFloat2x16((b & 0x03c003c0u) | low.y | 0x3c003c00u));
+}
+f16vec4 deqK(Kr r, uint s) {
+    f16vec2 dm = unpackFloat2x16(r.h[s >> 1]);
+    uint w = r.low[s >> 2], i = s & 3u;
+    uvec2 low = uvec2(i == 0u ? w << 4 : w >> (4u * i - 4u), i == 0u ? w << 2 : w >> (4u * i - 2u)) & 0x00300030u;
+    return fma(codes(r.q, s, low), f16vec4(dm.x), f16vec4(dm.y));
+}
+f16vec4 deqV(Vr r, uint s) {
+    uvec4 h = r.h[s >> 1];
+    return fma(codes(r.q, s, uvec2(0u)), f16vec4(unpackFloat2x16(h.x), unpackFloat2x16(h.y)), f16vec4(unpackFloat2x16(h.z), unpackFloat2x16(h.w)));
+}
+#endif
+
+// over the four lanes that hold parts of the same column
+float colMax(float v) { v = max(v, subgroupShuffleXor(v, 16u)); return max(v, subgroupShuffleXor(v, 32u)); }
+float colAdd(float v) { v += subgroupShuffleXor(v, 16u); return v + subgroupShuffleXor(v, 32u); }
+
+void main() {
+    uint lane = gl_SubgroupInvocationID, lh = lane >> 4, G = pc.group, kvh = gl_WorkGroupID.y;
+    uint pos = U32(pc.par).v[0], last = pos + pc.tokens - 1u;
+    uint ro = 8u * (lh & 1u) + 4u * (lh >> 1); // this lane's four rows of a 16-row tile
+    CM_B Q[TQ][8];
+    uint tok[TQ], head[TQ];
+    int hi[TQ], lo[TQ]; // the positions the lane's query may see
+#ifdef TREE
+    uint seen[TQ];
+#endif
+    [[unroll]] for (uint j = 0u; j < TQ; j++) {
+        uint r = (gl_WorkGroupID.x * TQ + j) * 16u + (lane & 15u);
+        tok[j] = r / G;
+        head[j] = kvh * G + r % G;
+        uint tk = min(tok[j], pc.tokens - 1u);
+        hi[j] = int(pc.block != 0u ? last : pos + tk);
+#ifdef TREE
+        uint row = U32(pc.par).v[PAR_SEEN + tk];
+        seen[j] = pc.block != 0u ? 0xffffu : row & 0xffffu;
+        lo[j] = pc.window > 0u ? int(pos + (row >> 16) + 1u) - int(pc.window) : 0;
+#else
+        lo[j] = pc.window > 0u ? int(pos + tk + 1u) - int(pc.window) : 0;
+#endif
+        U2 q = U2(pc.q + uint64_t((tk * pc.heads + head[j]) * 256u + ro * 2u));
+        [[unroll]] for (uint s = 0u; s < 8u; s++) {
+            uvec2 w = q.v[4u * s];
+            f16vec2 a = unpackFloat2x16(w.x), b = unpackFloat2x16(w.y);
+            Q[j][s][0] = a.x; Q[j][s][1] = a.y; Q[j][s][2] = b.x; Q[j][s][3] = b.y;
+        }
+    }
+    // tiles of the range, cut to what these tokens see
+    uint first = pc.window > 0u ? uint(max(0, int(pos + 1u) - int(pc.window))) >> 4 : 0u;
+    uint t0 = (first / pc.spt + gl_WorkGroupID.z) * pc.spt;
+    uint ta = min(gl_WorkGroupID.x * TQ * 16u / G, pc.tokens - 1u), tb = min(((gl_WorkGroupID.x + 1u) * TQ * 16u - 1u) / G, pc.tokens - 1u);
+    uint t1 = min(t0 + pc.spt, ((pc.block != 0u ? last : pos + tb) >> 4) + 1u);
+    if (pc.window > 0u) t0 = max(t0, (uint(max(0, int(pos + ta + 1u) - int(pc.window))) >> 4) & ~(CS - 1u));
+
+    float m[TQ], l[TQ];
+    CM_C O[TQ][8];
+    [[unroll]] for (uint j = 0u; j < TQ; j++) {
+        m[j] = -1e30; l[j] = 0.0;
+        [[unroll]] for (uint e = 0u; e < 8u; e++) O[j][e] = CM_C(0.0);
+    }
+    for (uint t = t0; t < t1; t += CS) {
+        uint64_t at[CS];
+        Kr kr[CS];
+        Vr vr[CS];
+        [[unroll]] for (uint c = 0u; c < CS; c++) {
+            at[c] = tileAt(pc.base, pc.par, pc.page_bytes, pc.off, pc.ring, pc.head_tiles, kvh, t + c);
+            kr[c] = loadK(at[c], lane);
+        }
+        [[unroll]] for (uint c = 0u; c < CS; c++) vr[c] = loadV(at[c] + KTB, lane);
+        CM_C S[TQ][CS];
+        [[unroll]] for (uint c = 0u; c < CS; c++) {
+            [[unroll]] for (uint j = 0u; j < TQ; j++) S[j][c] = CM_C(0.0);
+            [[unroll]] for (uint s = 0u; s < 8u; s++) {
+                f16vec4 a = deqK(kr[c], s);
+                CM_A ma;
+                ma[0] = a.x; ma[1] = a.y; ma[2] = a.z; ma[3] = a.w;
+                [[unroll]] for (uint j = 0u; j < TQ; j++) S[j][c] = coopMatMulAdd(ma, Q[j][s], S[j][c]);
+            }
+        }
+        bool past = pc.window == 0u && (t + CS) * 16u <= pos; // every query sees all of it
+        CM_B P[TQ][CS];
+        [[unroll]] for (uint j = 0u; j < TQ; j++) {
+            float v[CS][4], bm = -1e30; // powers of 2: qnorm.comp has scaled Q
+            if (past) {
+                [[unroll]] for (uint c = 0u; c < CS; c++) [[unroll]] for (uint i = 0u; i < 4u; i++) {
+                    v[c][i] = S[j][c][i];
+                    bm = max(bm, v[c][i]);
+                }
+            } else [[unroll]] for (uint c = 0u; c < CS; c++) [[unroll]] for (uint i = 0u; i < 4u; i++) {
+                int p = int((t + c) * 16u + ro + i);
+                bool see = p <= hi[j] && p >= lo[j];
+#ifdef TREE
+                see = see && (p < int(pos) || ((seen[j] >> uint(p - int(pos))) & 1u) != 0u);
+#endif
+                v[c][i] = see ? S[j][c][i] : -1e30;
+                bm = max(bm, v[c][i]);
+            }
+            bm = max(m[j], colMax(bm));
+            float f = exp2(m[j] - bm), sum = 0.0;
+            [[unroll]] for (uint c = 0u; c < CS; c++) [[unroll]] for (uint i = 0u; i < 4u; i++) {
+                float e = past || v[c][i] > -1e29 ? exp2(v[c][i] - bm) : 0.0;
+                sum += e;
+                P[j][c][i] = float16_t(e);
+            }
+            l[j] = l[j] * f + sum;
+            if (subgroupAny(f != 1.0)) {
+                [[unroll]] for (uint e = 0u; e < 8u; e++) [[unroll]] for (uint i = 0u; i < 4u; i++) O[j][e][i] *= f;
+            }
+            m[j] = bm;
+        }
+        [[unroll]] for (uint c = 0u; c < CS; c++) [[unroll]] for (uint e = 0u; e < 8u; e++) {
+            f16vec4 a = deqV(vr[c], e);
+            CM_A ma;
+            ma[0] = a.x; ma[1] = a.y; ma[2] = a.z; ma[3] = a.w;
+            [[unroll]] for (uint j = 0u; j < TQ; j++) O[j][e] = coopMatMulAdd(ma, P[j][c], O[j][e]);
+        }
+    }
+    [[unroll]] for (uint j = 0u; j < TQ; j++) {
+        float s = colAdd(l[j]);
+        if (tok[j] >= pc.tokens) continue;
+        V4 y = V4(pc.y + uint64_t((tok[j] * pc.heads + head[j]) * pc.nz + gl_WorkGroupID.z) * 528ul);
+        if (lh == 0u) y.v[0] = vec4(m[j], s, 0.0, 0.0);
+        [[unroll]] for (uint e = 0u; e < 8u; e++) y.v[1u + 4u * e + ro / 4u] = vec4(O[j][e][0], O[j][e][1], O[j][e][2], O[j][e][3]);
+    }
+}

@@ -1,0 +1,27 @@
+#version 460
+// Startup check of the matrix register layout that mm.comp relies on (common.glsl has it): A and C are loaded with
+// 16·row + column, and each lane compares its own elements with the ones it should hold. ok = 1 if all agree.
+#include "common.glsl"
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_KHR_shader_subgroup_vote : require
+
+layout(local_size_x = 64) in;
+layout(push_constant) uniform PC { uint64_t ok; } pc;
+shared float16_t As[256];
+shared float Cs[256];
+
+void main() {
+    uint t = gl_LocalInvocationID.x, lane = gl_SubgroupInvocationID;
+    for (uint i = t; i < 256u; i += 64u) { As[i] = float16_t(i); Cs[i] = float(i); }
+    barrier();
+    coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> a;
+    coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> c;
+    coopMatLoad(a, As, 0, 16, gl_CooperativeMatrixLayoutRowMajor);
+    coopMatLoad(c, Cs, 0, 16, gl_CooperativeMatrixLayoutRowMajor);
+    uint m = lane & 15u, k = 8u * ((lane >> 4) & 1u) + 4u * (lane >> 5);
+    bool same = a.length() == 4 && c.length() == 4;
+    for (uint i = 0; i < 4u; i++) same = same && a[i] == float16_t(16u * m + k + i) && c[i] == float(16u * (k + i) + m);
+    if (subgroupAll(same) && subgroupElect()) U32(pc.ok).v[0] = 1u;
+}
